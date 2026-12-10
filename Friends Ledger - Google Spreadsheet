@@ -1,0 +1,293 @@
+
+/************************************************************
+ * FRIENDS LEDGER — DEVELOPMENT SPREADSHEET
+ * Spreadsheet-bound Apps Script
+ ************************************************************/
+
+
+/******************** CONFIGURATION ********************/
+
+const SPREADSHEET_ID = "1rg8ZOitXcv4gkTAKSwTECJYOjQCp85ptRjTTG7loK_8";
+
+const DEVELOPMENT_FORM_ID = "1u6i8dXYsv_TTLq2SXQD9CoAdAK_K5F36QIuicDY2tco";
+
+const ADMIN_EMAIL = "hamidi.majid.96@gmail.com";
+
+
+/******************** DASHBOARD ********************/
+
+function repairDashboard() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sh = ss.getSheetByName("Dashboard");
+
+  if (!sh) {
+    throw new Error("Dashboard sheet not found.");
+  }
+
+  // This function resets the Dashboard only.
+  sh.getRange("A1:G1000").breakApart();
+  sh.getRange("A1:G1000").clear();
+
+  sh.getRange("A1:E1").setValues([[
+    "Member ID",
+    "Member Name",
+    "Total Sent",
+    "Total Received",
+    "Net Balance"
+  ]]);
+
+  sh.getRange("A2").setFormula(
+    '=IFERROR(FILTER(Members!A2:B500,Members!A2:A500<>""),"")'
+  );
+
+  sh.getRange("C2").setFormula(
+    '=MAP(B2:B1000,LAMBDA(n,IF(n="","",SUMIF(Transactions!C:C,n,Transactions!E:E))))'
+  );
+
+  sh.getRange("D2").setFormula(
+    '=MAP(B2:B1000,LAMBDA(n,IF(n="","",SUMIF(Transactions!D:D,n,Transactions!E:E))))'
+  );
+
+  sh.getRange("E2").setFormula(
+    '=MAP(C2:C1000,D2:D1000,LAMBDA(s,r,IF(s="","",s-r)))'
+  );
+
+  sh.getRange("A1:E1")
+    .setBackground("#1F3B57")
+    .setFontColor("#FFFFFF")
+    .setFontWeight("bold")
+    .setHorizontalAlignment("center");
+
+  sh.getRange("C2:E1000")
+    .setNumberFormat("#,##0;[Red]-#,##0;0");
+
+  sh.setFrozenRows(1);
+  sh.setColumnWidth(1, 110);
+  sh.setColumnWidth(2, 180);
+  sh.setColumnWidths(3, 3, 180);
+
+  SpreadsheetApp.flush();
+
+  Logger.log("Dashboard repaired successfully.");
+}
+
+
+/******************** MEMBER MANAGEMENT ********************/
+
+function addMember() {
+  const email = Session.getActiveUser().getEmail();
+
+  if (!email || email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+    SpreadsheetApp.getUi().alert(
+      "Access denied. Only the ledger administrator can add members."
+    );
+    return;
+  }
+
+  const ui = SpreadsheetApp.getUi();
+
+  const response = ui.prompt(
+    "Register New Member",
+    "Enter the member's full name:",
+    ui.ButtonSet.OK_CANCEL
+  );
+
+  if (response.getSelectedButton() !== ui.Button.OK) return;
+
+  const name = response.getResponseText().trim();
+
+  if (!name) {
+    ui.alert("Please enter a valid name.");
+    return;
+  }
+
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sh = ss.getSheetByName("Members");
+
+  if (!sh) {
+    throw new Error("Members sheet not found.");
+  }
+
+  const lastRow = sh.getLastRow();
+
+  const existingData = lastRow >= 2
+    ? sh.getRange(2, 1, lastRow - 1, 2).getValues()
+    : [];
+
+  const existingNames = existingData.map(row => row[1]);
+
+  if (existingNames.some(n =>
+    String(n).trim().toLowerCase() === name.toLowerCase()
+  )) {
+    ui.alert("This member already exists.");
+    return;
+  }
+
+  let maxId = 0;
+
+  existingData.forEach(row => {
+    const match = String(row[0]).match(/^M(\d+)$/);
+
+    if (match) {
+      maxId = Math.max(maxId, Number(match[1]));
+    }
+  });
+
+  const newId = "M" + String(maxId + 1).padStart(3, "0");
+
+  sh.appendRow([newId, name]);
+
+  try {
+    syncDevelopmentFormMemberChoices();
+  } catch (error) {
+    ui.alert(
+      "Member was added, but Form synchronization failed:\n" +
+      error.message
+    );
+    return;
+  }
+
+  ui.alert(
+    "Member successfully registered!\n\n" +
+    "Name: " + name + "\n" +
+    "Member ID: " + newId
+  );
+}
+
+
+/******************** FORM SYNCHRONIZATION ********************/
+
+function syncDevelopmentFormMemberChoices() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const members = ss.getSheetByName("Members");
+
+  if (!members) {
+    throw new Error("Members sheet not found.");
+  }
+
+  const lastRow = members.getLastRow();
+
+  const names = lastRow >= 2
+    ? [...new Set(
+        members.getRange(2, 2, lastRow - 1, 1)
+          .getValues()
+          .flat()
+          .map(name => String(name).trim())
+          .filter(Boolean)
+      )]
+    : [];
+
+  if (names.length === 0) {
+    throw new Error("No member names found.");
+  }
+
+  const form = FormApp.openById(DEVELOPMENT_FORM_ID);
+
+  // Custom Split intentionally remains outside this synchronization
+  // until we resume development of that transaction type.
+  const questionTitles = [
+    "Who paid the expense?",
+    "Who benefited from the expense?",
+    "Who originally paid the expense?",
+    "Who is repaying the debt?",
+    "Who shared the expense?"
+  ];
+
+  let updated = 0;
+
+  form.getItems().forEach(item => {
+    if (!questionTitles.includes(item.getTitle().trim())) return;
+
+    switch (item.getType()) {
+      case FormApp.ItemType.LIST:
+        item.asListItem().setChoiceValues(names);
+        updated++;
+        break;
+
+      case FormApp.ItemType.MULTIPLE_CHOICE:
+        item.asMultipleChoiceItem().setChoiceValues(names);
+        updated++;
+        break;
+
+      case FormApp.ItemType.CHECKBOX:
+        item.asCheckboxItem().setChoiceValues(names);
+        updated++;
+        break;
+    }
+  });
+
+  Logger.log(
+    `Updated ${updated} Form questions with ${names.length} members.`
+  );
+}
+
+
+/******************** SHEET PROTECTION ********************/
+
+function protectLedger() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+
+  const protectedSheets = [
+    "Dashboard",
+    "Bilateral Balances",
+    "Members",
+    "Transactions"
+  ];
+
+  protectedSheets.forEach(name => {
+    const sh = ss.getSheetByName(name);
+
+    if (!sh) {
+      throw new Error("Missing sheet: " + name);
+    }
+
+    // Remove protections previously created by this function.
+    sh.getProtections(SpreadsheetApp.ProtectionType.SHEET)
+      .filter(p =>
+        p.getDescription() === "Friends Ledger: Admin protected"
+      )
+      .forEach(p => p.remove());
+
+    const protection = sh.protect()
+      .setDescription("Friends Ledger: Admin protected")
+      .setWarningOnly(false);
+
+    protection.addEditor(ADMIN_EMAIL);
+
+    const otherEditors = protection.getEditors().filter(
+      editor =>
+        editor.getEmail().toLowerCase() !== ADMIN_EMAIL.toLowerCase()
+    );
+
+    if (otherEditors.length > 0) {
+      protection.removeEditors(otherEditors);
+    }
+
+    if (protection.canDomainEdit()) {
+      protection.setDomainEdit(false);
+    }
+  });
+
+  SpreadsheetApp.flush();
+
+  SpreadsheetApp.getUi().alert(
+    "Protection successfully applied to all four ledger sheets."
+  );
+}
+
+
+/******************** CUSTOM MENU ********************/
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("Friends Ledger")
+    .addItem("Add New Member (Admin)", "addMember")
+    .addItem(
+      "Synchronize Form Member Choices",
+      "syncDevelopmentFormMemberChoices"
+    )
+    .addSeparator()
+    .addItem("Repair Dashboard", "repairDashboard")
+    .addItem("Apply Sheet Protection (Admin)", "protectLedger")
+    .addToUi();
+}
