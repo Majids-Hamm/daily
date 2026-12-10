@@ -1,0 +1,896 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 650px;
+      margin: 35px auto;
+      padding: 20px;
+      color: #222;
+      background: #f7f8fa;
+    }
+
+    .panel {
+      background: white;
+      padding: 24px;
+      border-radius: 12px;
+      box-shadow: 0 2px 12px rgba(0,0,0,.07);
+    }
+
+    h2 { margin-top: 0; }
+
+    label {
+      display: block;
+      margin-top: 17px;
+      margin-bottom: 6px;
+      font-weight: bold;
+    }
+
+    input, select, button {
+      width: 100%;
+      padding: 12px;
+      font-size: 15px;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+    }
+
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      margin: 0;
+      flex-shrink: 0;
+    }
+
+    button {
+      margin-top: 18px;
+      border: 0;
+      background: #2457a7;
+      color: white;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: .55;
+      cursor: not-allowed;
+    }
+
+    button.secondary { background: #666; }
+
+    .muted {
+      color: #666;
+      font-size: 13px;
+    }
+
+    #status {
+      margin-top: 18px;
+      padding: 12px;
+      border-radius: 6px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .success { background: #e8f5e9; color: #205b29; }
+    .error { background: #ffebee; color: #a32121; }
+    .info { background: #edf2fa; color: #23446f; }
+    .hidden { display: none; }
+
+    .participant-list {
+      border: 1px solid #ddd;
+      border-radius: 7px;
+      padding: 8px 14px;
+      margin-top: 8px;
+    }
+
+    .participant-option {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0;
+      padding: 9px 0;
+      font-weight: normal;
+      border-bottom: 1px solid #eee;
+    }
+
+    .participant-option:last-child { border-bottom: 0; }
+
+    .share-entry {
+      padding: 12px;
+      margin-top: 10px;
+      background: #f7f8fa;
+      border-radius: 7px;
+    }
+
+    .share-entry label { margin-top: 0; }
+    .share-entry input { margin-top: 5px; }
+
+    .share-summary {
+      margin-top: 18px;
+      padding: 14px;
+      border-radius: 7px;
+      background: #f7f8fa;
+      line-height: 1.8;
+    }
+
+    .summary-positive {
+      color: #218838;
+      font-weight: normal;
+    }
+
+    .summary-negative {
+      color: #dc3545;
+      font-weight: normal;
+    }
+
+    .summary-correct {
+      color: #218838;
+      font-weight: bold;
+    }
+
+    @media (max-width: 480px) {
+      body { margin: 10px auto; padding: 12px; }
+      .panel { padding: 18px; }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="panel">
+    <h2>Welcome, My Fellow Medical Writer!</h2>
+
+    <div id="loginSection">
+      <p>Sign in with any Google account and enter the shared ledger password.</p>
+
+      <p id="googleAccountInfo" class="muted">
+        You are not signed in.
+      </p>
+
+      <button id="loginButton" disabled>Loading...</button>
+
+      <label for="accessPassword">Ledger password</label>
+      <input
+        id="accessPassword"
+        type="password"
+        autocomplete="current-password"
+        placeholder="Enter the shared ledger password"
+      >
+
+      <button id="unlockButton" disabled>Unlock Ledger</button>
+
+      <button id="loginLogoutButton" class="secondary hidden">
+        Sign out
+      </button>
+    </div>
+
+    <div id="appSection" class="hidden">
+      <p id="memberInfo" class="muted"></p>
+
+      <button id="logoutButton" class="secondary">Sign out</button>
+
+      <hr style="margin-top:24px; border:0; border-top:1px solid #ddd;">
+
+      <label for="transactionType">Transaction type</label>
+      <select id="transactionType">
+        <option value="expense">Individual Expense</option>
+        <option value="repayment">Repayment</option>
+        <option value="equalSplit">Equal Split</option>
+        <option value="customSplit">Custom Split</option>
+      </select>
+
+      <div id="transactionFields"></div>
+
+      <button id="submitButton">Submit Transaction</button>
+    </div>
+
+    <div id="status" class="info">Preparing sign-in...</div>
+  </div>
+
+<script>
+  const loginSection = document.getElementById('loginSection');
+  const appSection = document.getElementById('appSection');
+  const loginButton = document.getElementById('loginButton');
+  const unlockButton = document.getElementById('unlockButton');
+  const loginLogoutButton = document.getElementById('loginLogoutButton');
+  const logoutButton = document.getElementById('logoutButton');
+  const submitButton = document.getElementById('submitButton');
+  const statusBox = document.getElementById('status');
+  const typeSelect = document.getElementById('transactionType');
+  const fields = document.getElementById('transactionFields');
+  const passwordInput = document.getElementById('accessPassword');
+
+  let currentUser = null;
+  let currentToken = null;
+  let currentAccessPassword = null;
+  let memberNames = [];
+  let loadingAccount = false;
+
+  function showStatus(message, type = 'info') {
+    statusBox.textContent = message;
+    statusBox.className = type;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, character => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    })[character]);
+  }
+
+  function memberOptions() {
+    let html = '<option value="">Select a member</option>';
+
+    memberNames.forEach(name => {
+      const safe = escapeHtml(name);
+      html += `<option value="${safe}">${safe}</option>`;
+    });
+
+    return html;
+  }
+
+  function memberSelect(id, label) {
+    return `
+      <label for="${id}">${label}</label>
+      <select id="${id}">
+        ${memberOptions()}
+      </select>
+    `;
+  }
+
+  function amountField(id, label, allowZero = false) {
+    return `
+      <label for="${id}">${label}</label>
+      <input
+        id="${id}"
+        type="number"
+        min="${allowZero ? '0' : '0.01'}"
+        step="0.01"
+        placeholder="0.00"
+      >
+    `;
+  }
+
+  function descriptionField() {
+    return `
+      <label for="description">Description (optional)</label>
+      <input
+        id="description"
+        type="text"
+        maxlength="500"
+        placeholder="What was this expense for?"
+      >
+    `;
+  }
+
+  function participantCheckboxPicker() {
+    let html = `
+      <label>Select participants</label>
+      <p class="muted">
+        Tick all members who participated in this expense. Make sure to add the payer too, if he/she was also part of it.
+      </p>
+      <div class="participant-list">
+    `;
+
+    memberNames.forEach((name, index) => {
+      const safe = escapeHtml(name);
+
+      html += `
+        <label class="participant-option">
+          <input
+            type="checkbox"
+            class="participant-checkbox"
+            data-index="${index}"
+            value="${safe}"
+          >
+          <span>${safe}</span>
+        </label>
+      `;
+    });
+
+    html += '</div>';
+    return html;
+  }
+
+  function renderFields() {
+    const type = typeSelect.value;
+    let html = '';
+
+    if (type === 'expense') {
+      html += memberSelect('payer', 'Who paid?');
+      html += memberSelect('beneficiary', 'Who benefited?');
+      html += amountField('amount', 'Amount');
+    }
+
+    if (type === 'repayment') {
+      html += memberSelect('repayer', 'Who is repaying the debt?');
+      html += memberSelect(
+        'originalCreditor',
+        'Who is receiving repayment?'
+      );
+      html += amountField('amount', 'Repayment amount');
+    }
+
+    if (type === 'equalSplit') {
+      html += memberSelect('payer', 'Who paid the total expense?');
+      html += participantCheckboxPicker();
+      html += amountField('total', 'Total expense');
+
+      html += `
+        <div id="equalSplitSummary" class="share-summary">
+          <div>
+            Total participants selected:
+            <strong id="equalParticipantCount">0</strong>
+          </div>
+          <div style="margin-top:8px;">
+            Share per participant:
+          </div>
+          <div id="equalParticipantShares" style="margin-top:5px;">
+            Select participants and enter total expense.
+          </div>
+        </div>
+      `;
+    }
+
+    if (type === 'customSplit') {
+      html += memberSelect('payer', 'Who paid the total expense?');
+      html += amountField('total', 'Total expense');
+      html += amountField('payerShare', "Payer's own share (Input 0 if he/she is not part of it)", true);
+      html += participantCheckboxPicker();
+
+      html += `<div id="participantShareFields"></div>`;
+    }
+
+    html += descriptionField();
+    fields.innerHTML = html;
+
+    document.querySelectorAll('.participant-checkbox')
+      .forEach(checkbox => {
+        checkbox.addEventListener('change', function() {
+          updateCustomShareFields();
+          updateEqualSplitSummary();
+        });
+      });
+
+    if (type === 'customSplit') {
+      updateCustomShareFields();
+    }
+
+    if (type === 'equalSplit') {
+      const totalInput = document.getElementById('total');
+
+      if (totalInput) {
+        totalInput.addEventListener('input', updateEqualSplitSummary);
+      }
+
+      updateEqualSplitSummary();
+    }
+  }
+
+  function updateCustomShareFields() {
+    if (typeSelect.value !== 'customSplit') return;
+
+    const container = document.getElementById(
+      'participantShareFields'
+    );
+
+    if (!container) return;
+
+    const previousShares = {};
+
+    container.querySelectorAll('[data-share-index]').forEach(input => {
+      previousShares[input.dataset.shareIndex] = input.value;
+    });
+
+    let html = '<h3>Participant shares</h3>';
+
+    document.querySelectorAll(
+      '.participant-checkbox:checked'
+    ).forEach(checkbox => {
+      const index = checkbox.dataset.index;
+      const name = checkbox.value;
+      const previousValue = previousShares[index] || '';
+
+      html += `
+        <div class="share-entry">
+          <label for="share${index}">
+            ${escapeHtml(name)}'s share
+          </label>
+          <input
+            id="share${index}"
+            data-share-index="${index}"
+            type="number"
+            min="0.01"
+            step="0.01"
+            placeholder="0.00"
+            value="${escapeHtml(previousValue)}"
+          >
+        </div>
+      `;
+    });
+
+    html += `
+      <div id="customSplitSummary" class="share-summary">
+        <div>
+          Total of all shares:
+          <strong id="sharesTotal">0.00</strong>
+        </div>
+        <div>
+          Remaining amount:
+          <strong id="sharesRemaining">—</strong>
+        </div>
+      </div>
+    `;
+
+    container.innerHTML = html;
+
+    container.querySelectorAll('[data-share-index]').forEach(input => {
+      input.addEventListener('input', updateCustomSplitSummary);
+    });
+
+    const totalInput = document.getElementById('total');
+    const payerShareInput = document.getElementById('payerShare');
+
+    if (totalInput) {
+      totalInput.oninput = updateCustomSplitSummary;
+    }
+
+    if (payerShareInput) {
+      payerShareInput.oninput = updateCustomSplitSummary;
+    }
+
+    updateCustomSplitSummary();
+  }
+
+  function toCents(value) {
+    if (value === '' || value === null || value === undefined) {
+      return 0;
+    }
+
+    const number = Number(value);
+
+    if (!Number.isFinite(number)) return 0;
+
+    return Math.round(number * 100);
+  }
+
+  function formatCents(cents) {
+    return (cents / 100).toFixed(2);
+  }
+
+  function updateCustomSplitSummary() {
+    if (typeSelect.value !== 'customSplit') return;
+
+    const totalInput = document.getElementById('total');
+    const payerShareInput = document.getElementById('payerShare');
+    const totalDisplay = document.getElementById('sharesTotal');
+    const remainingDisplay = document.getElementById('sharesRemaining');
+    const summary = document.getElementById('customSplitSummary');
+
+    if (!totalInput || !payerShareInput ||
+        !totalDisplay || !remainingDisplay || !summary) {
+      return;
+    }
+
+    let sharesTotal = toCents(payerShareInput.value);
+
+    document.querySelectorAll(
+      '#participantShareFields [data-share-index]'
+    ).forEach(input => {
+      sharesTotal += toCents(input.value);
+    });
+
+    totalDisplay.textContent = formatCents(sharesTotal);
+
+    if (
+      totalInput.value === '' ||
+      !Number.isFinite(Number(totalInput.value))
+    ) {
+      remainingDisplay.textContent = 'Enter total expense';
+      remainingDisplay.className = '';
+      return;
+    }
+
+    const expenseTotal = toCents(totalInput.value);
+    const remaining = expenseTotal - sharesTotal;
+
+    remainingDisplay.textContent = formatCents(remaining);
+    remainingDisplay.className = '';
+
+    if (remaining > 0) {
+      remainingDisplay.classList.add('summary-positive');
+    } else if (remaining < 0) {
+      remainingDisplay.classList.add('summary-negative');
+    } else {
+      remainingDisplay.classList.add('summary-correct');
+      remainingDisplay.textContent += ' ✓';
+    }
+  }
+
+  function updateEqualSplitSummary() {
+    if (typeSelect.value !== 'equalSplit') return;
+
+    const totalInput = document.getElementById('total');
+    const countDisplay = document.getElementById('equalParticipantCount');
+    const sharesDisplay = document.getElementById('equalParticipantShares');
+
+    if (!totalInput || !countDisplay || !sharesDisplay) return;
+
+    const participants = selectedMembers();
+    const count = participants.length;
+
+    countDisplay.textContent = count;
+
+    if (count === 0) {
+      sharesDisplay.textContent = 'Select participants first.';
+      return;
+    }
+
+    if (
+      totalInput.value === '' ||
+      !Number.isFinite(Number(totalInput.value)) ||
+      Number(totalInput.value) <= 0
+    ) {
+      sharesDisplay.textContent = 'Enter the total expense.';
+      return;
+    }
+
+    const totalCents = toCents(totalInput.value);
+
+    const baseShare = Math.floor(totalCents / count);
+    const remainder = totalCents % count;
+
+    let html = '';
+
+    participants.forEach((name, index) => {
+      const participantShare =
+        baseShare + (index < remainder ? 1 : 0);
+
+      html += `
+        <div style="padding:5px 0; border-bottom:1px solid #eee;">
+          ${escapeHtml(name)}:
+          <strong>${formatCents(participantShare)}</strong>
+        </div>
+      `;
+    });
+
+    sharesDisplay.innerHTML = html;
+  }
+
+  function selectedMembers() {
+    return Array.from(
+      document.querySelectorAll('.participant-checkbox:checked')
+    ).map(checkbox => checkbox.value);
+  }
+
+  function createRequestId() {
+    if (window.crypto && crypto.randomUUID) {
+      return crypto.randomUUID();
+    }
+
+    return Date.now().toString(36) +
+      '_' + Math.random().toString(36).slice(2);
+  }
+
+  function getRequest() {
+    const type = typeSelect.value;
+
+    const request = {
+      type,
+      description: document.getElementById('description').value.trim(),
+      requestId: createRequestId()
+    };
+
+    if (type === 'expense') {
+      request.payer = document.getElementById('payer').value;
+      request.beneficiary = document.getElementById('beneficiary').value;
+      request.amount = document.getElementById('amount').value;
+    }
+
+    if (type === 'repayment') {
+      request.repayer = document.getElementById('repayer').value;
+      request.originalCreditor =
+        document.getElementById('originalCreditor').value;
+      request.amount = document.getElementById('amount').value;
+    }
+
+    if (type === 'equalSplit') {
+      request.payer = document.getElementById('payer').value;
+      request.participants = selectedMembers();
+      request.total = document.getElementById('total').value;
+    }
+
+    if (type === 'customSplit') {
+      request.payer = document.getElementById('payer').value;
+      request.total = document.getElementById('total').value;
+      request.payerShare =
+        document.getElementById('payerShare').value;
+
+      request.participants = [];
+
+      document.querySelectorAll(
+        '.participant-checkbox:checked'
+      ).forEach(checkbox => {
+        const index = checkbox.dataset.index;
+        const shareInput = document.getElementById('share' + index);
+
+        request.participants.push({
+          name: checkbox.value,
+          share: shareInput ? shareInput.value : ''
+        });
+      });
+    }
+
+    return request;
+  }
+
+  function validateRequest(request) {
+    if (request.type === 'expense') {
+      if (!request.payer || !request.beneficiary || !request.amount) {
+        throw new Error('Please complete all required fields.');
+      }
+    }
+
+    if (request.type === 'repayment') {
+      if (!request.repayer ||
+          !request.originalCreditor ||
+          !request.amount) {
+        throw new Error('Please complete all required fields.');
+      }
+    }
+
+    if (request.type === 'equalSplit') {
+      if (!request.payer || !request.total ||
+          request.participants.length === 0) {
+        throw new Error('Please select a payer, participants and total.');
+      }
+    }
+
+    if (request.type === 'customSplit') {
+      if (!request.payer || !request.total ||
+          request.payerShare === '') {
+        throw new Error('Please complete the payer and total details.');
+      }
+
+      for (const participant of request.participants) {
+        if (!participant.share) {
+          throw new Error(
+            'Please enter a share for ' + participant.name + '.'
+          );
+        }
+      }
+    }
+  }
+
+  function unlockLedger() {
+    if (!currentUser) {
+      showStatus('Please sign in with Google first.', 'error');
+      return;
+    }
+
+    const password = passwordInput.value;
+
+    if (!password) {
+      showStatus('Please enter the shared ledger password.', 'error');
+      passwordInput.focus();
+      return;
+    }
+
+    if (loadingAccount) return;
+
+    loadingAccount = true;
+    unlockButton.disabled = true;
+    showStatus('Checking your sign-in and ledger password...');
+
+    currentUser.getIdToken().then(token => {
+      currentToken = token;
+
+      google.script.run
+        .withSuccessHandler(function(data) {
+          loadingAccount = false;
+          unlockButton.disabled = false;
+
+          memberNames = data.members || [];
+
+          if (!memberNames.length) {
+            showStatus(
+              'No registered members were found in the Development spreadsheet.',
+              'error'
+            );
+            return;
+          }
+
+          currentAccessPassword = password;
+
+          loginSection.classList.add('hidden');
+          appSection.classList.remove('hidden');
+
+          document.getElementById('memberInfo').textContent =
+            'Signed in as ' + data.email;
+
+          renderFields();
+
+          showStatus(
+            'Password accepted. Ledger unlocked.',
+            'success'
+          );
+        })
+        .withFailureHandler(function(error) {
+          loadingAccount = false;
+          unlockButton.disabled = false;
+          currentToken = null;
+          currentAccessPassword = null;
+
+          showStatus(
+            'Could not unlock the ledger: ' + error.message,
+            'error'
+          );
+        })
+        .getAuthorizedLedgerData(token, password);
+
+    }).catch(error => {
+      loadingAccount = false;
+      unlockButton.disabled = false;
+
+      showStatus(
+        'Could not obtain Google sign-in token: ' + error.message,
+        'error'
+      );
+    });
+  }
+
+  function submitTransaction() {
+    if (!currentToken || !currentUser || !currentAccessPassword) {
+      showStatus('Please sign in and unlock the ledger again.', 'error');
+      return;
+    }
+
+    let request;
+
+    try {
+      request = getRequest();
+      validateRequest(request);
+    } catch (error) {
+      showStatus(error.message, 'error');
+      return;
+    }
+
+    submitButton.disabled = true;
+    typeSelect.disabled = true;
+
+    showStatus('Submitting transaction. Please wait...');
+
+    google.script.run
+      .withSuccessHandler(function(result) {
+        submitButton.disabled = false;
+        typeSelect.disabled = false;
+
+        let message = result.message;
+
+        if (result.transactionIds && result.transactionIds.length) {
+          message += '\n\nTransaction IDs:\n' +
+            result.transactionIds.join('\n');
+        }
+
+        if (result.duplicate) {
+          message += '\n\nThis was a previously processed submission.';
+        }
+
+        showStatus(message, 'success');
+
+        renderFields();
+      })
+      .withFailureHandler(function(error) {
+        submitButton.disabled = false;
+        typeSelect.disabled = false;
+
+        showStatus(
+          'Submission failed: ' + error.message,
+          'error'
+        );
+      })
+      .submitWebTransaction(
+        currentToken,
+        currentAccessPassword,
+        request
+      );
+  }
+
+  function signOut() {
+    firebase.auth().signOut();
+  }
+
+  typeSelect.addEventListener('change', renderFields);
+  submitButton.addEventListener('click', submitTransaction);
+  unlockButton.addEventListener('click', unlockLedger);
+
+  loginButton.addEventListener('click', async function() {
+    loginButton.disabled = true;
+    showStatus('Opening Google sign-in...');
+
+    try {
+      const provider = new firebase.auth.GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+
+      await firebase.auth().signInWithPopup(provider);
+
+    } catch (error) {
+      loginButton.disabled = false;
+      showStatus('Sign-in failed: ' + error.message, 'error');
+    }
+  });
+
+  loginLogoutButton.addEventListener('click', signOut);
+  logoutButton.addEventListener('click', signOut);
+
+  google.script.run
+    .withSuccessHandler(function(config) {
+      try {
+        firebase.initializeApp(config);
+
+        firebase.auth().onAuthStateChanged(function(user) {
+          currentUser = user;
+          currentToken = null;
+          currentAccessPassword = null;
+
+          if (user) {
+            loginSection.classList.remove('hidden');
+            appSection.classList.add('hidden');
+
+            loginButton.disabled = true;
+            loginButton.textContent = 'Google account connected';
+
+            document.getElementById('googleAccountInfo').textContent =
+              'Signed in as ' + user.email;
+
+            unlockButton.disabled = false;
+            loginLogoutButton.classList.remove('hidden');
+
+            showStatus(
+              'Google sign-in successful. Enter the shared password to unlock the ledger.'
+            );
+
+          } else {
+            memberNames = [];
+            loadingAccount = false;
+
+            passwordInput.value = '';
+
+            loginSection.classList.remove('hidden');
+            appSection.classList.add('hidden');
+
+            loginButton.disabled = false;
+            loginButton.textContent = 'Sign in with Google';
+
+            unlockButton.disabled = true;
+            loginLogoutButton.classList.add('hidden');
+
+            showStatus('Please sign in with Google to continue.');
+          }
+        });
+
+      } catch (error) {
+        showStatus(
+          'Firebase initialization failed: ' + error.message,
+          'error'
+        );
+      }
+    })
+    .withFailureHandler(function(error) {
+      showStatus('Configuration error: ' + error.message, 'error');
+    })
+    .getFirebaseWebConfig();
+</script>
+</body>
+</html>
