@@ -1,0 +1,565 @@
+
+/**
+ * Friends Ledger Web Backend - Development
+ * Authentication and configuration checks only.
+ * No spreadsheet writes in this version.
+ */
+
+
+
+function testBackendConfiguration() {
+  const props = PropertiesService.getScriptProperties();
+
+/**
+  #DEFINE THESE IN THE APP SCRIPT SETTINGS
+  */
+
+  const apiKey = props.getProperty('FIREBASE_API_KEY');
+  const projectId = props.getProperty('FIREBASE_PROJECT_ID');
+  const spreadsheetId = props.getProperty('LEDGER_SPREADSHEET_ID');
+  const accessPassword = props.getProperty('LEDGER_ACCESS_PASSWORD');
+
+  if (!apiKey || !projectId || !spreadsheetId || !accessPassword) {
+    throw new Error(
+      'Missing Script Properties. Check FIREBASE_API_KEY, ' +
+      'FIREBASE_PROJECT_ID, LEDGER_SPREADSHEET_ID, and ' +
+      'LEDGER_ACCESS_PASSWORD.'
+    );
+  }
+
+  if (projectId !== 'friends-ledger-development') {
+    throw new Error('Unexpected Firebase project ID.');
+  }
+
+  const ss = SpreadsheetApp.openById(spreadsheetId);
+
+  const requiredSheets = [
+    'Dashboard',
+    'Bilateral Balances',
+    'Members',
+    'Transactions'
+  ];
+
+  const missing = requiredSheets.filter(
+    name => !ss.getSheetByName(name)
+  );
+
+  if (missing.length) {
+    throw new Error(
+      'Missing Development sheets: ' + missing.join(', ')
+    );
+  }
+
+  return {
+    success: true,
+    firebaseProject: projectId,
+    spreadsheet: ss.getName(),
+    message: 'Configuration checks passed. No data was changed.'
+  };
+}
+
+
+/**
+ * Validates a Firebase ID token through Firebase Authentication.
+ * Returns the verified account identity, not ledger authorization.
+ */
+function verifyFirebaseIdToken_(idToken) {
+  if (!idToken || typeof idToken !== 'string') {
+    throw new Error('A Firebase sign-in token is required.');
+  }
+
+  const props = PropertiesService.getScriptProperties();
+  const apiKey = props.getProperty('FIREBASE_API_KEY');
+  const projectId = props.getProperty('FIREBASE_PROJECT_ID');
+
+  if (!apiKey || !projectId) {
+    throw new Error('Firebase configuration is missing.');
+  }
+
+  const url =
+    'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' +
+    encodeURIComponent(apiKey);
+
+  const response = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({ idToken: idToken }),
+    muteHttpExceptions: true
+  });
+
+  if (response.getResponseCode() !== 200) {
+    throw new Error('Firebase sign-in is invalid or has expired.');
+  }
+
+  const result = JSON.parse(response.getContentText());
+  const user = result.users && result.users[0];
+
+  if (!user || !user.localId || user.disabled) {
+    throw new Error('Firebase account is unavailable.');
+  }
+
+  const isGoogleAccount = (user.providerUserInfo || []).some(
+    provider => provider.providerId === 'google.com'
+  );
+
+  if (!isGoogleAccount || user.emailVerified !== true) {
+    throw new Error('A verified Google sign-in is required.');
+  }
+
+  return {
+    uid: user.localId,
+    email: user.email || '',
+    displayName: user.displayName || ''
+  };
+}
+
+
+
+
+/**
+ * Returns registered member names from the Development ledger.
+ * This function is for backend use only.
+ */
+function getRegisteredMembers_() {
+  const spreadsheetId = PropertiesService
+    .getScriptProperties()
+    .getProperty('LEDGER_SPREADSHEET_ID');
+
+  const ss = SpreadsheetApp.openById(spreadsheetId);
+  const sheet = ss.getSheetByName('Members');
+
+  if (!sheet) {
+    throw new Error('Members sheet not found.');
+  }
+
+  const lastRow = sheet.getLastRow();
+
+  if (lastRow < 2) {
+    return [];
+  }
+
+  return sheet
+    .getRange(2, 2, lastRow - 1, 1)
+    .getDisplayValues()
+    .flat()
+    .map(name => name.trim())
+    .filter(name => name !== '');
+}
+
+
+
+
+function authorizeLedgerMember(idToken, accessPassword) {
+  const expectedPassword = PropertiesService
+    .getScriptProperties()
+    .getProperty('LEDGER_ACCESS_PASSWORD');
+
+  if (!expectedPassword) {
+    throw new Error('Ledger access password is not configured.');
+  }
+
+  if (
+    typeof accessPassword !== 'string' ||
+    accessPassword !== expectedPassword
+  ) {
+    throw new Error('Incorrect ledger password.');
+  }
+
+  const identity = verifyFirebaseIdToken_(idToken);
+
+  return {
+    authorized: true,
+    memberName: identity.displayName || identity.email,
+    role: 'member',
+    email: identity.email,
+    uid: identity.uid
+  };
+}
+
+
+
+
+function doGet() {
+  return HtmlService
+    .createHtmlOutputFromFile('Login')
+    .setTitle('Friends Ledger - Sign In');
+}
+
+function getFirebaseWebConfig() {
+  const props = PropertiesService.getScriptProperties();
+
+  const config = {
+    apiKey: props.getProperty('FIREBASE_API_KEY'),
+    authDomain: props.getProperty('FIREBASE_PROJECT_ID') + '.firebaseapp.com',
+    projectId: props.getProperty('FIREBASE_PROJECT_ID'),
+    appId: props.getProperty('FIREBASE_APP_ID')
+  };
+
+  if (!config.apiKey || !config.projectId || !config.appId) {
+    throw new Error('Firebase web configuration is incomplete.');
+  }
+
+  return config;
+}
+
+
+
+
+
+/**
+ * WEB TRANSACTION PROCESSOR
+ * Development only.
+ * Every request must provide a valid Firebase ID token
+ * and a unique requestId.
+ */
+
+function submitWebTransaction(idToken, accessPassword, request) {
+  // Authenticate and authorize on every submission.
+  const identity = authorizeLedgerMember(idToken, accessPassword);
+
+  if (!request || typeof request !== 'object') {
+    throw new Error('Invalid transaction request.');
+  }
+
+  const requestId = String(request.requestId || '').trim();
+
+  if (!/^[A-Za-z0-9_-]{8,100}$/.test(requestId)) {
+    throw new Error('Invalid submission reference. Please retry.');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+
+  try {
+    const cache = CacheService.getScriptCache();
+    const cacheKey = 'websub_' + identity.uid + '_' + requestId;
+
+    // Prevent accidental duplicate retries for six hours.
+    const previous = cache.get(cacheKey);
+
+    if (previous) {
+      const result = JSON.parse(previous);
+      result.duplicate = true;
+      return result;
+    }
+
+    const props = PropertiesService.getScriptProperties();
+    const spreadsheetId = props.getProperty('LEDGER_SPREADSHEET_ID');
+
+    const ss = SpreadsheetApp.openById(spreadsheetId);
+    const tx = ss.getSheetByName('Transactions');
+    const membersSheet = ss.getSheetByName('Members');
+
+    if (!tx || !membersSheet) {
+      throw new Error('Required Development sheets were not found.');
+    }
+
+    const lastMemberRow = membersSheet.getLastRow();
+
+    const validMembers = lastMemberRow >= 2
+      ? membersSheet.getRange(2, 2, lastMemberRow - 1, 1)
+          .getDisplayValues()
+          .flat()
+          .map(name => name.trim())
+          .filter(Boolean)
+      : [];
+
+    const memberSet = new Set(validMembers);
+
+    const requireMember = (value, label) => {
+      const name = String(value || '').trim();
+
+      if (!name || !memberSet.has(name)) {
+        throw new Error(
+          label + ' is blank or is not a registered member: ' + name
+        );
+      }
+
+      return name;
+    };
+
+    const readCents = (value, label, allowZero) => {
+      const text = String(value ?? '').replace(/,/g, '').trim();
+
+      if (!/^\d+(\.\d{1,2})?$/.test(text)) {
+        throw new Error(
+          label + ' must be a valid amount with at most two decimal places.'
+        );
+      }
+
+      const amount = Number(text);
+
+      if (!Number.isFinite(amount) ||
+          (allowZero ? amount < 0 : amount <= 0)) {
+        throw new Error(
+          label + (allowZero
+            ? ' cannot be negative.'
+            : ' must be greater than zero.')
+        );
+      }
+
+      return Math.round(amount * 100);
+    };
+
+    const description = String(request.description || '').trim();
+
+    if (description.length > 500) {
+      throw new Error('Description cannot exceed 500 characters.');
+    }
+
+    const transactions = [];
+    let customSplitProcessed = false;
+
+    // 1. Individual expense on behalf.
+    if (request.type === 'expense') {
+      const payer = requireMember(request.payer, 'Payer');
+      const beneficiary = requireMember(
+        request.beneficiary, 'Beneficiary'
+      );
+
+      if (payer === beneficiary) {
+        throw new Error('Payer and beneficiary must be different.');
+      }
+
+      const cents = readCents(request.amount, 'Amount', false);
+
+      transactions.push({
+        from: payer,
+        to: beneficiary,
+        cents
+      });
+    }
+
+    // 2. Repayment.
+    else if (request.type === 'repayment') {
+      const creditor = requireMember(
+        request.originalCreditor, 'Original creditor'
+      );
+
+      const repayer = requireMember(request.repayer, 'Repayer');
+
+      if (creditor === repayer) {
+        throw new Error('Creditor and repayer must be different.');
+      }
+
+      const cents = readCents(request.amount, 'Repayment amount', false);
+
+      transactions.push({
+        from: repayer,
+        to: creditor,
+        cents
+      });
+    }
+
+    // 3. Equal split.
+    else if (request.type === 'equalSplit') {
+      const payer = requireMember(request.payer, 'Payer');
+
+      if (!Array.isArray(request.participants) ||
+          request.participants.length === 0) {
+        throw new Error('Select at least one participant.');
+      }
+
+      const participants = request.participants.map(name =>
+        requireMember(name, 'Participant')
+      );
+
+      if (new Set(participants).size !== participants.length) {
+        throw new Error('A participant was selected more than once.');
+      }
+
+      const totalCents = readCents(
+        request.total, 'Total expense', false
+      );
+
+      if (totalCents < participants.length) {
+        throw new Error(
+          'The total must provide at least one cent per participant.'
+        );
+      }
+
+      const baseShare = Math.floor(
+        totalCents / participants.length
+      );
+
+      const remainder = totalCents % participants.length;
+
+      participants.forEach((participant, index) => {
+        if (participant === payer) return;
+
+        const share = baseShare + (index < remainder ? 1 : 0);
+
+        transactions.push({
+          from: payer,
+          to: participant,
+          cents: share
+        });
+      });
+    }
+
+    // 4. Custom split.
+    else if (request.type === 'customSplit') {
+      customSplitProcessed = true;
+
+      const payer = requireMember(request.payer, 'Payer');
+
+      const totalCents = readCents(
+        request.total, 'Total expense', false
+      );
+
+      const payerCents = readCents(
+        request.payerShare, "Payer's share", true
+      );
+
+      if (!Array.isArray(request.participants)) {
+        throw new Error('Invalid custom split participants.');
+      }
+
+      const seen = new Set();
+      let assignedCents = payerCents;
+
+      request.participants.forEach((item, index) => {
+        if (!item || typeof item !== 'object') {
+          throw new Error('Invalid participant entry.');
+        }
+
+        const participant = requireMember(
+          item.name, 'Participant ' + (index + 1)
+        );
+
+        if (participant === payer) {
+          throw new Error(
+            'The payer cannot also be entered as a participant.'
+          );
+        }
+
+        if (seen.has(participant)) {
+          throw new Error(
+            participant + ' has been entered more than once.'
+          );
+        }
+
+        const shareCents = readCents(
+          item.share,
+          'Participant ' + (index + 1) + ' share',
+          false
+        );
+
+        seen.add(participant);
+        assignedCents += shareCents;
+
+        transactions.push({
+          from: payer,
+          to: participant,
+          cents: shareCents
+        });
+      });
+
+      if (assignedCents !== totalCents) {
+        throw new Error(
+          'Shares do not add up to the total. Assigned: ' +
+          (assignedCents / 100).toFixed(2) +
+          '; Total: ' +
+          (totalCents / 100).toFixed(2)
+        );
+      }
+    }
+
+    else {
+      throw new Error('Unknown transaction type.');
+    }
+
+    if (transactions.length === 0 && !customSplitProcessed) {
+      throw new Error('No transaction rows were generated.');
+    }
+
+    const timestamp = new Date();
+    const firstNewRow = tx.getLastRow() + 1;
+
+    // Web transactions use W IDs to avoid collisions
+    // with the existing Form project's T IDs.
+    const lastRow = tx.getLastRow();
+
+    const existingIds = lastRow >= 2
+      ? tx.getRange(2, 1, lastRow - 1, 1).getDisplayValues().flat()
+      : [];
+
+    let nextNumber = existingIds.reduce((max, id) => {
+      const match = String(id).match(/^W(\d+)$/i);
+      return match
+        ? Math.max(max, Number(match[1]))
+        : max;
+    }, 0) + 1;
+
+    const rows = transactions.map(item => [
+      'W' + String(nextNumber++).padStart(5, '0'),
+      timestamp,
+      item.from,
+      item.to,
+      item.cents / 100,
+      description,
+      identity.email,
+      timestamp
+    ]);
+
+    let transactionIds = [];
+
+    if (rows.length > 0) {
+      transactionIds = rows.map(row => row[0]);
+
+      tx.getRange(
+        firstNewRow, 1, rows.length, 8
+      ).setValues(rows);
+
+      tx.getRange(firstNewRow, 2, rows.length, 1)
+        .setNumberFormat('yyyy-mm-dd');
+
+      tx.getRange(firstNewRow, 8, rows.length, 1)
+        .setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    }
+
+    SpreadsheetApp.flush();
+
+    const result = {
+      success: true,
+      duplicate: false,
+      memberName: identity.memberName,
+      transactionIds: transactionIds,
+      rowsWritten: rows.length,
+      message: rows.length
+        ? 'Transaction successfully recorded.'
+        : 'Custom split validated. No debt rows were necessary.'
+    };
+
+    // Save only after the spreadsheet write succeeds.
+    cache.put(cacheKey, JSON.stringify(result), 21600);
+
+    return result;
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+
+function getAuthorizedLedgerData(idToken, accessPassword) {
+  const identity = authorizeLedgerMember(idToken, accessPassword);
+  const members = getRegisteredMembers_();
+
+  return {
+    memberName: identity.memberName,
+    role: identity.role,
+    email: identity.email,
+    members: members
+  };
+}
+
+
+
+
+
+
+
+
+
